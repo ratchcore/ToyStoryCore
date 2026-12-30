@@ -1,0 +1,24 @@
+format_version = 5
+id = "toystory2.enhancement.pc-controls"
+version = "1.0.0"
+name = "PC Controls"
+author = "ViceCraftStudios"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Mouse camera, aiming along the view, crosshair and key names."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "SLES-02406"
+
+[[feature]]
+id = "pc-controls"
+name = "PC Controls"
+description = "Mouse and keyboard play."
+group = "Gameplay"
+default_enabled = true
+hidden = true
+
+[[plugin]]
+feature = "pc-controls"
+id = "toystory2.pc-controls"

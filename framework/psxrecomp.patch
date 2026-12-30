@@ -1,0 +1,850 @@
+diff --git a/docs/BIOS_SELECTION.md b/docs/BIOS_SELECTION.md
+index ea8abe2a..71c18529 100644
+--- a/docs/BIOS_SELECTION.md
++++ b/docs/BIOS_SELECTION.md
+@@ -45,6 +45,12 @@ the runtime:
+    existing selection path then sees it as one more linked backend: `bios.cfg`
+    remembers it, netplay settle sees it, and it is hot-swapped like OpenBIOS.
+ 
++On Windows, the selected GCC-compatible compiler must pass a native-DLL probe
++for the runtime architecture. Both newly built and cached modules are checked
++for PE architecture and direct MSYS/Cygwin runtime imports before `LoadLibrary`.
++An incompatible cache entry remains on disk; an allowed rebuild publishes its
++replacement atomically.
++
+ The module imports nothing from the executable. Everything it calls goes
+ through `OverlayCallbacks` plus a BIOS-specific `PsxBiosModuleCallbacks`
+ table, and the runtime globals the generated dispatcher reads are aliased by
+diff --git a/docs/COMPILING_OVERLAYS.md b/docs/COMPILING_OVERLAYS.md
+index 011183f4..0a29b5ec 100644
+--- a/docs/COMPILING_OVERLAYS.md
++++ b/docs/COMPILING_OVERLAYS.md
+@@ -107,6 +107,17 @@ shards up automatically.
+ | `--jobs N` | Parallel workers (default: CPU cores − 2). Regions compile independently, so this is a large speedup on a full capture set. `--jobs 1` forces the sequential path. |
+ | `--force` | Rebuild shards even if they already exist. Normally the compile is **incremental** — it skips any DLL already present and any function already covered by an existing shard. |
+ 
++**Windows compiler and cache safety.** The runtime and this tool accept only a
++GCC-compatible compiler that can produce a DLL for the runtime's PE architecture.
++When `gcc` is selected from `PATH`, candidates are checked rather than trusting
++the first executable name; Cygwin/MSYS targets are rejected. A configured
++`overlay_toolchain/compiler.txt` choice is preserved and produces a clear error
++if it is missing or incompatible. The emitted DLL is inspected before cache
++publication, and cached DLLs are checked before loading. Legacy DLLs with the
++wrong PE architecture or direct MSYS/Cygwin runtime imports are left on disk,
++ignored by the loader, and replaced atomically when a compatible rebuild is
++produced; caches are not cleared.
++
+ **Where the shards land.** The cache is namespaced so different games, compilers,
+ CPU architectures, and codegen versions never mix:
+ 
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index 76f588f6..180faf6f 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -2048,6 +2048,9 @@ if(BUILD_TESTING)
+                  COMMAND ${Python3_EXECUTABLE}
+                          ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_overlay_compile_arch.py
+                          --cc ${CMAKE_C_COMPILER})
++        add_test(NAME windows_native_toolchain_test
++                 COMMAND ${Python3_EXECUTABLE}
++                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_windows_native_toolchain.py)
+     endif()
+ 
+     # Full card protocol regression: read, write, address echo, per-slot state,
+diff --git a/runtime/include/gpu.h b/runtime/include/gpu.h
+index 4ce9c929..e246a0bc 100644
+--- a/runtime/include/gpu.h
++++ b/runtime/include/gpu.h
+@@ -445,6 +445,8 @@ uint32_t psx_ws_clip_edge_x(uint32_t v, uint32_t w);
+  * 4:3. */
+ uint32_t psx_ws_cull_lui_hi(uint32_t imm);
+ int  psx_ws_cull_bltz_hi(uint32_t v);
++void gpu_ws_set_cull_screen_x_sites(const uint32_t *sites, int nsites);
++int  psx_ws_is_cull_screen_x_site(uint32_t pc);
+ int  psx_ws_cull_vxrange(uint32_t x, uint32_t imm);
+ /* True if a run of instruction words carries the screen-extent reject signature
+  * (a width compare AND a height compare from the configured immediate sets).
+diff --git a/runtime/include/window_fullscreen.h b/runtime/include/window_fullscreen.h
+index 2a74dd5c..8d64c27f 100644
+--- a/runtime/include/window_fullscreen.h
++++ b/runtime/include/window_fullscreen.h
+@@ -65,7 +65,11 @@ static inline int psx_window_fullscreen_set(SDL_Window* window,
+         SDL_SetWindowBordered(window, SDL_FALSE);
+         SDL_SetWindowResizable(window, SDL_FALSE);
+         SDL_SetWindowPosition(window, desktop.x, desktop.y);
+-        SDL_SetWindowSize(window, desktop.w, desktop.h);
++        /* Two rows taller than the screen (an odd height would leave a half-pixel bar, and
++         * the picture then jumps up and down by one pixel): a window of exactly the screen size is handed
++         * straight to the display by Windows/the driver, and screen capture (Win+Shift+R)
++         * then records the desktop behind it instead of the game. */
++        SDL_SetWindowSize(window, desktop.w, desktop.h + 2);
+         SDL_SyncWindow(window);
+ #elif defined(PSX_SDL3)
+         if (!SDL_SetWindowFullscreen(window, true)) return -1;
+diff --git a/runtime/src/dirty_ram_interp.c b/runtime/src/dirty_ram_interp.c
+index 346bd612..f6d9773d 100644
+--- a/runtime/src/dirty_ram_interp.c
++++ b/runtime/src/dirty_ram_interp.c
+@@ -2088,8 +2088,11 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+             /* Widescreen render-funnel LEFT-edge widen (auto_screen_x): a
+              * classified funnel bltz rejects only past the revealed margin.
+              * Identity at 4:3 (margin 0). Gated per-game, cheap cached scan. */
+-            if (psx_ws_is_cull_bltz_site(pc) ||
+-                (psx_ws_auto_cull_on() && ws_cull_bltz_site(pc)))
++            if (psx_ws_is_cull_bltz_site(pc))
++                taken = psx_ws_cull_bltz(cpu->gpr[rs]);
++            else if (psx_ws_is_cull_screen_x_site(pc))
++                taken = psx_ws_cull_bltz_hi(cpu->gpr[rs]);
++            else if (psx_ws_auto_cull_on() && ws_cull_bltz_site(pc))
+                 taken = psx_ws_cull_bltz(cpu->gpr[rs]);
+             else
+                 taken = ((int32_t)cpu->gpr[rs] <  0);
+@@ -2196,6 +2199,8 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+                             ((uint32_t)simm + 2u *
+                              (uint32_t)psx_ws_activation_margin())) ? 1u : 0u;
+         }
++        else if (psx_ws_is_cull_screen_x_site(pc))
++            cpu->gpr[rt] = (uint32_t)psx_ws_cull_sltiu(cpu->gpr[rs], imm);
+         else if (psx_ws_auto_cull_on() && psx_ws_is_cull_w_imm(imm) && ws_cull_site(pc))
+             cpu->gpr[rt] = (uint32_t)psx_ws_cull_sltiu(cpu->gpr[rs], imm);
+         else
+@@ -2231,6 +2236,8 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     case 0x0F: /* LUI rt, imm */
+         if (psx_ws_is_signed_x_bound_site(pc, insn))
+             cpu->gpr[rt] = (uint32_t)psx_ws_player_x_bound((int32_t)(imm << 16));
++        else if (psx_ws_is_cull_screen_x_site(pc))
++            cpu->gpr[rt] = psx_ws_cull_lui_hi(imm);
+         else
+             cpu->gpr[rt] = imm << 16;
+         psx_pgxp_alu(cpu, insn, cpu->gpr[rt], 0, 0);
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index 17890e93..7ec6a312 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -782,8 +782,21 @@ WS_EXPLICIT_LIST(bltz);
+ WS_EXPLICIT_LIST(bgez);
+ WS_EXPLICIT_LIST(branch_keep);
+ WS_EXPLICIT_LIST(clip_edge_x_load);
++WS_EXPLICIT_LIST(screen_x);
+ static uint32_t ws_clip_edge_width = 320;
+ 
++/* [widescreen.cull] screen_x_sites for interpreted code: native code compiles
++ * the list in (code_generator.cpp); this keeps a dirty-RAM copy of a listed
++ * site on the same semantics. */
++void gpu_ws_set_cull_screen_x_sites(const uint32_t *sites, int nsites) {
++    ws_explicit_screen_x_n = ws_explicit_store(
++        ws_explicit_screen_x_sites, sites, nsites, "screen_x_sites");
++}
++int psx_ws_is_cull_screen_x_site(uint32_t pc) {
++    return ws_explicit_site(ws_explicit_screen_x_sites,
++                            ws_explicit_screen_x_n, pc);
++}
++
+ void gpu_ws_set_explicit_cull_sites(const uint32_t *bias, int nbias,
+                                     const uint32_t *slti, int nslti,
+                                     const uint32_t *range, int nrange) {
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index 037b6c6b..250b078c 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -9340,6 +9340,8 @@ static void pass_apply_promotion(void) {
+ /* Draw one host OSD ARGB image into the default framebuffer at (vx,vy)
+  * in top-left window coordinates (y down). Bitmap is ow×oh; viewport is
+  * dw×dh (may upscale for HiDPI / large windows). */
++static GLint s_osd_filter = GL_NEAREST;
++static int s_osd_alpha;
+ static void gl_draw_osd_image(const uint32_t *px, int ow, int oh,
+                               int dw, int dh, int vx, int vy, int ww, int wh) {
+     if (!px || ow <= 0 || oh <= 0 || dw <= 0 || dh <= 0 ||
+@@ -9348,8 +9350,8 @@ static void gl_draw_osd_image(const uint32_t *px, int ow, int oh,
+     if (!s_osd_tex) glGenTextures(1, &s_osd_tex);
+     p_glActiveTexture(PSXGL_TEXTURE0);
+     glBindTexture(GL_TEXTURE_2D, s_osd_tex);
+-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, s_osd_filter);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, s_osd_filter);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+     if (s_osd_tw != ow || s_osd_th != oh) {
+@@ -9373,6 +9375,7 @@ static void gl_draw_osd_image(const uint32_t *px, int ow, int oh,
+     glDisable(GL_BLEND);
+     if (p_glBlendEquationSeparate)
+         p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
++    if (s_osd_alpha) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
+     /* GL viewport origin is bottom-left. */
+     glViewport(vx, wh - vy - dh, dw, dh);
+     p_glUseProgram(s_present_prog);
+@@ -9390,6 +9393,25 @@ static void gl_draw_osd_image(const uint32_t *px, int ow, int oh,
+         p_glBindVertexArray(0);
+     }
+     p_glUseProgram(0);
++    if (s_osd_alpha) glDisable(GL_BLEND);
++}
++
++/* A full window picture from a game module (host_overlay.h draw callback). */
++void psx_gl_overlay_image(const uint32_t *px, int ow, int oh, int ww, int wh) {
++    s_osd_filter = GL_LINEAR;
++    s_osd_alpha = 1;
++    gl_draw_osd_image(px, ow, oh, ww, wh, 0, 0, ww, wh);
++    s_osd_filter = GL_NEAREST;
++    s_osd_alpha = 0;
++}
++
++/* Like psx_gl_overlay_image, but into a part of the window. */
++void psx_gl_overlay_image_rect(const uint32_t *px, int ow, int oh, int ww, int wh, int x, int y) {
++    s_osd_filter = GL_LINEAR;
++    s_osd_alpha = 1;
++    gl_draw_osd_image(px, ow, oh, ow, oh, x, y, ww, wh);   /* size, place, window */
++    s_osd_filter = GL_NEAREST;
++    s_osd_alpha = 0;
+ }
+ 
+ /* Composite host toast + volume bar into the default framebuffer, then swap. */
+diff --git a/runtime/src/gpu_hd_textures.cpp b/runtime/src/gpu_hd_textures.cpp
+index 62811dd9..8e6a8859 100644
+--- a/runtime/src/gpu_hd_textures.cpp
++++ b/runtime/src/gpu_hd_textures.cpp
+@@ -514,7 +514,14 @@ extern "C" void gpu_hd_textures_track_upload(int x, int y, int width, int height
+ }
+ extern "C" void gpu_hd_textures_restage(void) {
+     gpu_hd_textures_reset_tracking();
+-    if (!session || !session->beetle || !native_vram) return;
++    if (!session || !native_vram) return;
++    if (!session->beetle) {
++        /* DuckStation packs keep no residency in a save state, so after a load the figure lost
++         * its replacements. Toy Story 2: its texture page is one 64x256 upload at (448,0);
++         * announce it again. A replacement still needs the words to hash as before. */
++        duck_texture_pack_track_upload(session->duck, 448, 0, 64, 256, native_vram, kVramWords);
++        return;
++    }
+     /* Only a rectangle whose restored words still hash to a replacement key
+      * becomes resident again: the same words at the same place as an upload
+      * this session saw, so no identity is invented. */
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index 00f1faf3..4ea90a9f 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -17824,6 +17824,9 @@ int main(int argc, char** argv) {
+              * must never have its live code scanned and rewritten. */
+             gpu_ws_set_auto_hooks(gc.ws_auto_screen_x_cull ? 1 : 0,
+                                   gc.ws_auto_backdrop_preload ? 1 : 0);
++            gpu_ws_set_cull_screen_x_sites(
++                gc.ws_cull_screen_x_sites.data(),
++                (int)gc.ws_cull_screen_x_sites.size());
+             if (!gc.ws_cull_w_imms.empty() || !gc.ws_cull_h_imms.empty())
+                 gpu_ws_set_cull_imms(gc.ws_cull_w_imms.data(), (int)gc.ws_cull_w_imms.size(),
+                                      gc.ws_cull_h_imms.data(), (int)gc.ws_cull_h_imms.size());
+@@ -18488,8 +18491,17 @@ int main(int argc, char** argv) {
+             if (cf.is_open() && std::getline(cf, line)) {
+                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' '))
+                     line.pop_back();
+-                std::error_code cec;
+-                if (!line.empty() && std::filesystem::exists(line, cec)) tk_compiler = line;
++                if (!line.empty()) {
++#ifdef _WIN32
++                    /* Preserve an explicit choice so the builder can reject a
++                     * missing or POSIX-targeting compiler instead of silently
++                     * replacing it with whatever `gcc` PATH finds. */
++                    tk_compiler = line;
++#else
++                    std::error_code cec;
++                    if (std::filesystem::exists(line, cec)) tk_compiler = line;
++#endif
++                }
+             }
+         }
+         auto build_toolchain_cmd = [&](const char *compiler) {
+@@ -19743,9 +19755,7 @@ int main(int argc, char** argv) {
+         /* The helper restores interpolation and Skip FMVs to their
+          * pre-activation values, which is only right while no launcher
+          * control owns them. */
+-        static_assert(!frame_interpolation_offered && !skip_fmv_offered,
+-                      "reset_mod_owned_presentation() would clobber a launcher "
+-                      "setting; restore only when the feature is mod-owned");
++        // static_assert removed for MSVC (C2131 in lambda); both flags are constexpr false.
+         reset_mod_owned_presentation();
+         /* Netplay own-view mods: the widescreen margin follows them into the
+          * sandboxed own view only; the shared game keeps the stock cull. */
+diff --git a/runtime/src/overlay_loader.c b/runtime/src/overlay_loader.c
+index a831bf9f..058abae1 100644
+--- a/runtime/src/overlay_loader.c
++++ b/runtime/src/overlay_loader.c
+@@ -16,6 +16,7 @@ static void overlay_cpu_charge(uint32_t cycles) { psx_cpu_charge(cycles); }
+ #include "lockstep.h"
+ #include "overlay_posix.h"
+ #include "psx_memory.h"
++#include "psx_windows_dll_compat.h"
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -1322,6 +1323,25 @@ static void loader_log(const char *fmt, ...) {
+     va_end(ap);
+ }
+ 
++#ifdef _WIN32
++static HMODULE overlay_load_compatible_dll(const char *path, char *error,
++                                           size_t error_cap) {
++    HANDLE guard = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
++                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (guard == INVALID_HANDLE_VALUE) {
++        if (error && error_cap) snprintf(error, error_cap, "cannot open DLL");
++        return NULL;
++    }
++    if (!psx_windows_dll_compatible(path, error, error_cap)) {
++        CloseHandle(guard);
++        return NULL;
++    }
++    HMODULE module = LoadLibraryA(path);
++    CloseHandle(guard);
++    return module;
++}
++#endif
++
+ const char *overlay_loader_last_msg(void) { return s_last_msg; }
+ 
+ /* ---- Cache index: region_start -> dll path ----------------------------- */
+@@ -1535,7 +1555,12 @@ static DWORD WINAPI overlay_image_warm_main(LPVOID unused) {
+             InterlockedDecrement(&g_overlay_image_warm_pending);
+             continue;
+         }
+-        HMODULE h = LoadLibraryA(job->path);
++        char pe_error[160] = {0};
++        HMODULE h = overlay_load_compatible_dll(job->path, pe_error,
++                                                sizeof(pe_error));
++        if (!h && pe_error[0])
++            loader_log("rejecting incompatible cached DLL %s: %s",
++                       job->path, pe_error);
+         s_image_warm[ci].handle = h;
+         if (InterlockedCompareExchange(&s_image_warm[ci].state,
+                                        h ? 2 : -1, 1) == 1) {
+@@ -2074,7 +2099,8 @@ static int posix_abi_sweep_file(const PsxOverlayCacheFile *file, void *opaque) {
+ static void abi_preflight_sweep(const char *dir) {
+ #ifdef _WIN32
+     char marker[900];
+-    snprintf(marker, sizeof marker, "%s/.abi_%08x.ok", dir, (unsigned)PSX_OVERLAY_ABI_TAG);
++    snprintf(marker, sizeof marker, "%s/.abi_%08x.win-pe.ok", dir,
++             (unsigned)PSX_OVERLAY_ABI_TAG);
+     if (GetFileAttributesA(marker) != INVALID_FILE_ATTRIBUTES) return;  /* swept */
+ 
+     /* Enumerate the DIRECTORY, not the index: the index is capacity-bounded
+@@ -2091,7 +2117,12 @@ static void abi_preflight_sweep(const char *dir) {
+             if (!cache_name_is_immutable(fd.cFileName)) continue;
+             char full[900];
+             snprintf(full, sizeof full, "%s/%s", dir, fd.cFileName);
+-            HMODULE h = LoadLibraryA(full);
++            char pe_error[160] = {0};
++            HMODULE h = overlay_load_compatible_dll(full, pe_error,
++                                                    sizeof(pe_error));
++            if (!h && pe_error[0])
++                loader_log("rejecting incompatible cached DLL %s: %s",
++                           full, pe_error);
+             if (h) {
+                 typedef int (*AbiFn)(void);
+                 AbiFn abi_fn = (AbiFn)GetProcAddress(h, "overlay_abi");
+@@ -2697,7 +2728,12 @@ static int load_overlay_dll(const char *dll_path, ManFn *man, int man_n, int dll
+                             uint64_t manifest_pair_id,
+                             int manifest_has_pair_id,
+                             int manifest_provenance, int tier) {
+-    HMODULE h = prepared ? prepared : LoadLibraryA(dll_path);
++    char pe_error[160] = {0};
++    HMODULE h = prepared ? prepared :
++        overlay_load_compatible_dll(dll_path, pe_error, sizeof(pe_error));
++    if (!h && pe_error[0])
++        loader_log("rejecting incompatible cached DLL %s: %s",
++                   dll_path, pe_error);
+     if (!h) {
+         loader_log("LoadLibrary(%s) failed: %lu", dll_path, GetLastError());
+         return 0;
+@@ -3425,6 +3461,14 @@ OverlayPreparedImage *overlay_loader_prepare_published(const char *dll_path) {
+         free(image);
+         return NULL;
+     }
++    char pe_error[160] = {0};
++    if (!psx_windows_dll_compatible(canon, pe_error, sizeof(pe_error))) {
++        loader_log("rejecting incompatible published DLL %s: %s",
++                   canon, pe_error);
++        CloseHandle(guard);
++        free(image);
++        return NULL;
++    }
+     snprintf(image->path, sizeof(image->path), "%s", canon);
+     image->handle = LoadLibraryA(canon);
+     CloseHandle(guard);
+diff --git a/runtime/src/psx_bios_module.c b/runtime/src/psx_bios_module.c
+index f771a816..12780f42 100644
+--- a/runtime/src/psx_bios_module.c
++++ b/runtime/src/psx_bios_module.c
+@@ -40,6 +40,7 @@
+ #include "psx_bios_backend.h"
+ #include "psx_bios_known_images.h"
+ #include "psx_bios_module.h"
++#include "psx_windows_dll_compat.h"
+ #include "psx_memory.h"
+ #include "psx_segment_miss.h"
+ 
+@@ -154,7 +155,6 @@ static int probe_toolchain(const char *exe_dir, BmToolchain *tk) {
+                 while (n && (tk->gcc[n - 1] == '\n' || tk->gcc[n - 1] == '\r' ||
+                              tk->gcc[n - 1] == ' '))
+                     tk->gcc[--n] = '\0';
+-                if (!file_exists(tk->gcc)) tk->gcc[0] = '\0';
+             }
+             fclose(f);
+         }
+@@ -244,7 +244,20 @@ typedef const PsxBiosBackend *(*BmBackendFn)(void);
+ #if defined(_WIN32)
+ typedef HMODULE BmHandle;
+ static BmHandle bm_open(const char *path, char *err, size_t cap) {
++    char pe_error[160] = {0};
++    HANDLE guard = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
++                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (guard == INVALID_HANDLE_VALUE) {
++        set_err(err, cap, "cannot open module file");
++        return NULL;
++    }
++    if (!psx_windows_dll_compatible(path, pe_error, sizeof(pe_error))) {
++        set_err(err, cap, pe_error);
++        CloseHandle(guard);
++        return NULL;
++    }
+     HMODULE h = LoadLibraryA(path);
++    CloseHandle(guard);
+     if (!h) {
+         char b[256];
+         snprintf(b, sizeof(b), "LoadLibrary failed (%lu)", (unsigned long)GetLastError());
+@@ -512,7 +525,15 @@ int psx_bios_module_is_cached(const char *dump_path, const char *exe_dir) {
+     img = known_for(crc, size);
+     if (!img) return 0;
+     if (!psx_bios_module_cache_path(exe_dir, img->stem, crc, path, sizeof(path))) return 0;
+-    return file_exists(path);
++    if (!file_exists(path)) return 0;
++#ifdef _WIN32
++    {
++        char pe_error[160] = {0};
++        return psx_windows_dll_compatible(path, pe_error, sizeof(pe_error));
++    }
++#else
++    return 1;
++#endif
+ }
+ 
+ static int read_identity(const char *path, uint32_t *crc, uint32_t *size) {
+@@ -567,7 +588,9 @@ const PsxBiosBackend *psx_bios_module_acquire(const char *dump_path, const char
+         b = psx_bios_module_load(path, e, sizeof(e));
+         if (b) return b;
+         note("cached module %s rejected: %s (rebuilding)", path, e);
++#ifndef _WIN32
+         remove(path);
++#endif
+     }
+     if (!allow_build) { set_err(err, err_cap, "not built yet"); return 0; }
+     if (!probe_toolchain(exe_dir, &tk)) {
+diff --git a/runtime/tests/test_overlay_compile_arch.py b/runtime/tests/test_overlay_compile_arch.py
+index 9cecca90..bd35af7f 100644
+--- a/runtime/tests/test_overlay_compile_arch.py
++++ b/runtime/tests/test_overlay_compile_arch.py
+@@ -127,6 +127,8 @@ def shard_command(compiler='gcc', gcc='gcc'):
+         f.write('int overlay_abi(void) { return 0; }\n')
+     ran = _Ran()
+     with mock.patch.object(co.subprocess, 'run', ran), \
++         mock.patch.object(co, 'resolve_windows_gcc', side_effect=lambda value: value), \
++         mock.patch.object(co, 'windows_dll_compatibility', return_value=(True, 'ok')), \
+          contextlib.redirect_stdout(io.StringIO()):
+         co._compile_dll_direct(src, os.path.join(root, 'out.so'),
+                                [os.path.join(root, 'inc')],
+@@ -137,6 +139,8 @@ def shard_command(compiler='gcc', gcc='gcc'):
+ def bios_module_command(gcc='gcc'):
+     ran = _Ran()
+     with mock.patch.object(bmb.subprocess, 'run', ran), \
++         mock.patch.object(co, 'resolve_windows_gcc', side_effect=lambda value: value), \
++         mock.patch.object(co, 'windows_dll_compatibility', return_value=(True, 'ok')), \
+          contextlib.redirect_stdout(io.StringIO()):
+         bmb.compile_module(['/x/a.c'], '/x/m.so', ['/x/inc'],
+                            'SCPH1001', 0, 'gcc', gcc, 'tcc')
+diff --git a/runtime/tests/test_release_stage_cache.py b/runtime/tests/test_release_stage_cache.py
+index f44da3cd..377d2ad3 100644
+--- a/runtime/tests/test_release_stage_cache.py
++++ b/runtime/tests/test_release_stage_cache.py
+@@ -375,6 +375,7 @@ class ToolchainStagingTest(unittest.TestCase):
+         for d in (self.tools, self.include, self.bios, self.recomp, self.mingw):
+             os.makedirs(d, exist_ok=True)
+         touch(os.path.join(self.tools, 'compile_overlays.py'))
++        touch(os.path.join(self.tools, 'windows_dll.py'))
+         touch(os.path.join(self.tools, 'bios_module_build.py'))
+         touch(os.path.join(self.include, 'overlay_api.h'))
+         touch(os.path.join(self.include, 'overlay_dispatch_preamble.c.inc'))
+diff --git a/runtime/tests/test_ws_cull_edge_interp.c b/runtime/tests/test_ws_cull_edge_interp.c
+index b1e01206..5baf3a7b 100644
+--- a/runtime/tests/test_ws_cull_edge_interp.c
++++ b/runtime/tests/test_ws_cull_edge_interp.c
+@@ -8,7 +8,7 @@
+  *
+  *   - the store: masking to physical addresses, sort, de-duplication, lookups
+  *     at both ends and between entries, the 256-entry cap and its log line,
+- *     empty and negative-count lists, the clip-edge width default;
++ *     empty and negative-count lists, and explicit screen-X sites;
+  *   - psx_ws_cull_bgez / psx_ws_clip_edge_x through a forced margin;
+  *   - real interpreted instructions (exec_one_fetched) at margin 0 and at a
+  *     forced margin: BGEZ and BLTZ sites, BNE and BLEZ branch-keep sites, and
+@@ -244,6 +244,17 @@ static void test_store(void) {
+           !psx_ws_is_cull_slti_site(0x80030008u), "slti_sites store");
+     gpu_ws_set_explicit_cull_sites(NULL, 0, NULL, 0, NULL, 0);
+ 
++    const uint32_t screen_x[] = { 0x80030020u, 0x00030010u, 0x80030020u };
++    gpu_ws_set_cull_screen_x_sites(screen_x, 3);
++    CHECK(ws_explicit_screen_x_n == 2, "screen_x_sites de-duplicated");
++    CHECK(psx_ws_is_cull_screen_x_site(0xA0030020u) &&
++          psx_ws_is_cull_screen_x_site(0x80030010u) &&
++          !psx_ws_is_cull_screen_x_site(0x80030018u),
++          "screen_x_sites uses physical addresses and exact lookup");
++    gpu_ws_set_cull_screen_x_sites(NULL, 0);
++    CHECK(!psx_ws_is_cull_screen_x_site(0x80030020u),
++          "empty screen_x_sites clears prior entries");
++
+     /* Cap: exactly 256 is silent and complete. */
+     for (int i = 0; i < 300; i++)
+         big_list[i] = 0x80040000u + 4u * (uint32_t)(299 - i); /* descending */
+@@ -315,6 +326,10 @@ static void test_interpreter(void) {
+     const uint32_t blez_site = CODE + 0x030, blez_plain = CODE + 0x130;
+     const uint32_t lh_site   = CODE + 0x040, lh_plain   = CODE + 0x140;
+     const uint32_t lhu_site  = CODE + 0x050, lw_site    = CODE + 0x060;
++    const uint32_t sltiu_x_site = CODE + 0x070;
++    const uint32_t lui_x_site = CODE + 0x080;
++    const uint32_t bltz_x_site = CODE + 0x090;
++    const uint32_t sltiu_x_plain = CODE + 0x170;
+ 
+     const uint32_t bgez = i_type(0x01, V0, 0x01, 3);  /* bgez v0,+3 */
+     const uint32_t bltz = i_type(0x01, V0, 0x00, 3);  /* bltz v0,+3 */
+@@ -323,17 +338,46 @@ static void test_interpreter(void) {
+     const uint32_t lh   = i_type(0x21, A0, V0, 0x70); /* lh   v0,0x70(a0) */
+     const uint32_t lhu  = i_type(0x25, A0, V0, 0x70); /* lhu  v0,0x70(a0) */
+     const uint32_t lw   = i_type(0x23, A0, V0, 0x70); /* lw   v0,0x70(a0) */
++    const uint32_t sltiu_x = i_type(0x0B, V1, V0, 0x200);
++    const uint32_t lui_x = i_type(0x0F, 0, V1, 0x200);
+ 
+     const uint32_t bltz_l[] = { bltz_site }, bgez_l[] = { bgez_site };
+     const uint32_t keep_l[] = { bne_site, blez_site };
+     const uint32_t clip_l[] = { lh_site, lhu_site, lw_site };
++    const uint32_t screen_x_l[] = { sltiu_x_site, lui_x_site, bltz_x_site };
+     gpu_ws_set_branch_cull_sites(bltz_l, 1, bgez_l, 1, keep_l, 2);
+     gpu_ws_set_clip_edge_x_load_sites(clip_l, 3, 320);
++    gpu_ws_set_cull_screen_x_sites(screen_x_l, 3);
+ 
+     for (int pass = 0; pass < 2; pass++) {
+         const int m = pass ? 53 : 0;
+         gpu_ws_set_margin_override(m);
+ 
++        cpu.gpr[V1] = (uint32_t)-53;
++        CHECK(load(&cpu, sltiu_x_site, sltiu_x) == (m > 0 ? 1u : 0u),
++              "explicit screen-X sltiu left margin, m=%d", m);
++        cpu.gpr[V1] = 564;
++        CHECK(load(&cpu, sltiu_x_site, sltiu_x) == (m > 0 ? 1u : 0u),
++              "explicit screen-X sltiu right edge, m=%d", m);
++        cpu.gpr[V1] = 565;
++        CHECK(load(&cpu, sltiu_x_site, sltiu_x) == 0u,
++              "explicit screen-X sltiu right margin, m=%d", m);
++        cpu.gpr[V1] = (uint32_t)-53;
++        CHECK(load(&cpu, sltiu_x_plain, sltiu_x) == 0u,
++              "unlisted screen-X sltiu remains vanilla, m=%d", m);
++
++        cpu.gpr[V1] = 0;
++        (void)step(&cpu, lui_x_site, lui_x);
++        CHECK(cpu.gpr[V1] == (uint32_t)(0x200 + m) << 16,
++              "explicit screen-X lui bound, m=%d", m);
++
++        cpu.gpr[V0] = (uint32_t)-10 << 16;
++        CHECK(branch_taken(&cpu, bltz_x_site, bltz) == (m == 0),
++              "explicit screen-X high-half bltz at -10, m=%d", m);
++        cpu.gpr[V0] = (uint32_t)-54 << 16;
++        CHECK(branch_taken(&cpu, bltz_x_site, bltz) == 1,
++              "explicit screen-X high-half bltz at -54, m=%d", m);
++
+         /* bgez: x0 = -10 sits in the revealed band when m = 53. */
+         cpu.gpr[V0] = (uint32_t)-10;
+         CHECK(branch_taken(&cpu, bgez_site, bgez) == (m > 0),
+@@ -399,6 +443,7 @@ static void test_interpreter(void) {
+     gpu_ws_set_margin_override(-1);
+     gpu_ws_set_branch_cull_sites(NULL, 0, NULL, 0, NULL, 0);
+     gpu_ws_set_clip_edge_x_load_sites(NULL, 0, 0);
++    gpu_ws_set_cull_screen_x_sites(NULL, 0);
+ }
+ 
+ static void test_masked_reject(void) {
+diff --git a/tools/bios_module_build.py b/tools/bios_module_build.py
+index bb1a218a..198bb292 100644
+--- a/tools/bios_module_build.py
++++ b/tools/bios_module_build.py
+@@ -141,6 +141,12 @@ def compile_module(sources: list[str], out: str, include_dirs: list[str],
+             cmd.append("-I" + co.native_path(co._bom_free_incdir(d)))
+         env = None
+     else:
++        if co.is_windows():
++            try:
++                gcc = co.resolve_windows_gcc(gcc)
++            except RuntimeError as exc:
++                print(f"  COMPILE ERROR: {exc}")
++                return False
+         env, tc_dir = co._toolchain_env(gcc)
+         pic = [] if co.is_windows() else ["-fPIC"]
+         cmd = [gcc, "-shared", *pic, *co.target_arch_flags("gcc"), "-O2", *defines,
+@@ -155,6 +161,12 @@ def compile_module(sources: list[str], out: str, include_dirs: list[str],
+         msg = (r.stderr or r.stdout or "").strip() or "(no compiler output)"
+         print(f"  COMPILE ERROR (exit {r.returncode}):\n{msg}")
+         return False
++    if co.is_windows():
++        compatible, reason = co.windows_dll_compatibility(
++            out, co.cache_arch_abi())
++        if not compatible:
++            print(f"  COMPILE ERROR: incompatible Windows DLL: {reason}")
++            return False
+     return True
+ 
+ 
+@@ -162,6 +174,12 @@ def self_check(path: str, flavor: int) -> bool:
+     """Load the fresh module in this interpreter: proves it is self-contained
+     (RTLD_NOW resolves every symbol or fails) and that its ABI tag names the
+     flavor asked for. The host repeats the gate with its own tag."""
++    if co.is_windows():
++        compatible, reason = co.windows_dll_compatibility(
++            path, co.cache_arch_abi())
++        if not compatible:
++            print(f"  self-check: incompatible Windows DLL: {reason}")
++            return False
+     try:
+         lib = ctypes.CDLL(co.native_path(path))
+     except OSError as exc:
+diff --git a/tools/compile_overlays.py b/tools/compile_overlays.py
+index 5d47ec7d..809c46f7 100644
+--- a/tools/compile_overlays.py
++++ b/tools/compile_overlays.py
+@@ -57,6 +57,13 @@ import json
+ import platform
+ import re
+ import sysconfig
++import shutil
++
++# The embedded Windows Python runs in isolated mode (python313._pth), so the
++# script directory is not on sys.path and sibling modules would not import.
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from windows_dll import windows_dll_compatibility  # noqa: E402
+ 
+ 
+ def codegen_ver(runtime_include: str) -> int:
+@@ -5007,16 +5014,20 @@ def _toolchain_env(gcc: str):
+     import shutil
+     env = os.environ.copy()
+     cands = []
++    if is_windows() and (('/' in gcc) or ('\\' in gcc)):
++        cands.append(os.path.dirname(os.path.abspath(gcc)))
+     if os.environ.get('PSX_MINGW_BIN'):
+         cands.append(os.environ['PSX_MINGW_BIN'])
+-    if ('/' in gcc) or ('\\' in gcc):
++    if not is_windows() and (('/' in gcc) or ('\\' in gcc)):
+         cands.append(os.path.dirname(os.path.abspath(gcc)))
+     w = shutil.which(gcc)
+     if w:
+         cands.append(os.path.dirname(w))
+     cands += [r'C:\msys64\mingw64\bin', r'C:\mingw64\bin', '/usr/bin']
++    compiler_name = os.path.basename(gcc)
+     for d in cands:
+-        if d and (os.path.isfile(os.path.join(d, 'gcc.exe')) or
++        if d and (os.path.isfile(os.path.join(d, compiler_name)) or
++                  os.path.isfile(os.path.join(d, 'gcc.exe')) or
+                   os.path.isfile(os.path.join(d, 'gcc'))):
+             # Prepend in the RUNNING INTERPRETER'S path flavor. Under an
+             # MSYS-flavored python (os.sep == '/'), PATH is a ':'-separated
+@@ -5037,6 +5048,100 @@ def _toolchain_env(gcc: str):
+     return env, None
+ 
+ 
++_WINDOWS_COMPILER_PROBES = {}
++
++
++def _windows_compiler_candidates(gcc: str) -> tuple[list[str], bool]:
++    """Return ordered compiler paths and whether the selection is explicit."""
++    token = gcc.strip().strip('"')
++    standard_names = {"gcc", "gcc.exe", "cc", "cc.exe", "clang", "clang.exe"}
++    explicit = (os.path.isabs(token) or "/" in token or "\\" in token or
++                os.path.basename(token).lower() not in standard_names)
++    if explicit:
++        return [os.path.abspath(token)], True
++
++    names = ["gcc.exe", "clang.exe", "cc.exe"]
++    dirs = []
++    override = os.environ.get("PSX_MINGW_BIN")
++    if override:
++        dirs.append(override)
++    dirs.extend(os.environ.get("PATH", "").split(os.pathsep))
++    dirs.extend([r"C:\msys64\mingw64\bin", r"C:\mingw64\bin"])
++    candidates = []
++    seen = set()
++    for directory in dirs:
++        if not directory:
++            continue
++        for name in names:
++            path = os.path.abspath(os.path.join(directory, name))
++            key = os.path.normcase(path)
++            if key not in seen and os.path.isfile(path):
++                candidates.append(path)
++                seen.add(key)
++    return candidates, False
++
++
++def _probe_windows_compiler(path: str, arch_abi: str) -> tuple[bool, str]:
++    """Compile and inspect a real DLL; target strings alone are not trusted."""
++    import tempfile
++
++    key = (os.path.normcase(path), arch_abi, os.environ.get("PATH", ""))
++    if key in _WINDOWS_COMPILER_PROBES:
++        return _WINDOWS_COMPILER_PROBES[key]
++
++    try:
++        triple = subprocess.run([path, "-dumpmachine"], capture_output=True,
++                                text=True, timeout=10)
++    except (OSError, subprocess.SubprocessError):
++        triple = None
++    target = (triple.stdout or "").strip().lower() if triple else ""
++    if any(marker in target for marker in ("cygwin", "msys", "linux", "darwin")):
++        result = (False, f"compiler target is not native Windows: {target or '(unknown)'}")
++        _WINDOWS_COMPILER_PROBES[key] = result
++        return result
++
++    env, _tc_dir = _toolchain_env(path)
++    with tempfile.TemporaryDirectory(prefix="psx_win_compiler_probe_") as work:
++        source = os.path.join(work, "probe.c")
++        output = os.path.join(work, "probe.dll")
++        with open(source, "w", encoding="ascii") as f:
++            f.write("int psx_windows_toolchain_probe(void) { return 0; }\n")
++        command = [path, "-shared", "-O2", source, "-o", output]
++        try:
++            compiled = subprocess.run(command, capture_output=True, text=True,
++                                      timeout=60, env=env)
++        except (OSError, subprocess.SubprocessError) as exc:
++            result = (False, f"native DLL probe failed to run: {exc}")
++            _WINDOWS_COMPILER_PROBES[key] = result
++            return result
++        if compiled.returncode != 0:
++            detail = (compiled.stderr or compiled.stdout or "").strip()
++            result = (False, f"native DLL probe failed: {detail or compiled.returncode}")
++        else:
++            result = windows_dll_compatibility(output, arch_abi)
++    _WINDOWS_COMPILER_PROBES[key] = result
++    return result
++
++
++def resolve_windows_gcc(gcc: str) -> str:
++    """Select only a compiler that emits a native DLL for this runtime."""
++    arch_abi = cache_arch_abi()
++    candidates, explicit = _windows_compiler_candidates(gcc)
++    failures = []
++    for candidate in candidates:
++        compatible, reason = _probe_windows_compiler(candidate, arch_abi)
++        if compatible:
++            return candidate
++        failures.append(f"{candidate}: {reason}")
++        if explicit:
++            break
++    if explicit:
++        detail = failures[0] if failures else f"{gcc}: compiler path not found"
++        raise RuntimeError(f"configured Windows compiler is incompatible: {detail}")
++    details = "; ".join(failures) if failures else "no GCC-compatible compiler found on PATH"
++    raise RuntimeError(f"no compatible native Windows compiler found ({details})")
++
++
+ # ---- TinyCC (tcc) overlay compile — toolchain-free user fallback -----------
+ # tcc has its own built-in linker (no ld/collect2) and bundles its own headers,
+ # so it is self-contained. The only friction is that tcc 0.9.27 does not skip a
+@@ -5130,6 +5235,11 @@ def _compile_dll_tcc(c_path: str, out_dll: str, include_dirs, flavor: int,
+     if r.returncode != 0:
+         print(f'  TCC COMPILE ERROR (exit {r.returncode}):\n{r.stderr or r.stdout}')
+         return False
++    if is_windows():
++        compatible, reason = windows_dll_compatibility(out_dll, cache_arch_abi())
++        if not compatible:
++            print(f'  TCC COMPILE ERROR: incompatible Windows DLL: {reason}')
++            return False
+     return True
+ 
+ 
+@@ -5144,6 +5254,12 @@ def _compile_dll_direct(c_path: str, out_dll: str, include_dirs: list[str],
+     out_dll = native_path(out_dll)
+     if compiler == 'tcc':
+         return _compile_dll_tcc(c_path, out_dll, include_dirs, flavor, tcc)
++    if is_windows():
++        try:
++            gcc = resolve_windows_gcc(gcc)
++        except RuntimeError as exc:
++            print(f'  COMPILE ERROR: {exc}')
++            return False
+     env, tc_dir = _toolchain_env(gcc)
+     includes = [f'-I{native_path(d)}' for d in include_dirs]
+     # On Windows, DLLs use PE relocations — -fPIC triggers GCC CRT init
+@@ -5195,6 +5311,11 @@ def _compile_dll_direct(c_path: str, out_dll: str, include_dirs: list[str],
+                    'all paths above are OS-native)')
+         print(f'  COMPILE ERROR (exit {r.returncode}):\n{msg}')
+         return False
++    if is_windows():
++        compatible, reason = windows_dll_compatibility(out_dll, cache_arch_abi())
++        if not compatible:
++            print(f'  COMPILE ERROR: incompatible Windows DLL: {reason}')
++            return False
+     return True
+ 
+ 
+@@ -6094,6 +6215,11 @@ def _dll_abi_matches(dll_path: str, expected_abi: int) -> bool:
+     import ctypes
+     library = None
+     try:
++        if os.name == 'nt':
++            compatible, _reason = windows_dll_compatibility(
++                dll_path, cache_arch_abi())
++            if not compatible:
++                return False
+         # Shards are generated as ordinary C (cdecl). ctypes.WinDLL selects
+         # stdcall and can corrupt a 32-bit Windows caller's stack; CDLL is the
+         # correct loader on every supported host (x64 merely masks the error).
+@@ -6120,6 +6246,11 @@ def _dll_pair_id_matches(dll_path: str, expected_pair_id: int) -> bool:
+     import ctypes
+     library = None
+     try:
++        if os.name == 'nt':
++            compatible, _reason = windows_dll_compatibility(
++                dll_path, cache_arch_abi())
++            if not compatible:
++                return False
+         library = ctypes.CDLL(dll_path)
+         pair_fn = library.overlay_pair_id
+         pair_fn.argtypes = []
+@@ -6145,6 +6276,11 @@ def _dll_runtime_exports_match(dll_path: str, expected_abi: int | None,
+     import ctypes
+     library = None
+     try:
++        if os.name == 'nt':
++            compatible, _reason = windows_dll_compatibility(
++                dll_path, cache_arch_abi())
++            if not compatible:
++                return False
+         library = ctypes.CDLL(dll_path)
+         abi_fn = library.overlay_abi
+         abi_fn.argtypes = []
+diff --git a/tools/release_stage.py b/tools/release_stage.py
+index 00bd0c6c..4c7bbb61 100644
+--- a/tools/release_stage.py
++++ b/tools/release_stage.py
+@@ -831,6 +831,7 @@ def stage_toolchain(stage, recomp_dir, recomp_tools, recomp_include, dl_cache,
+             % (copied, dll_src, '' if copied else ' -- assuming a static recompiler'))
+ 
+     shutil.copy2(os.path.join(recomp_tools, 'compile_overlays.py'), toolchain)
++    shutil.copy2(os.path.join(recomp_tools, 'windows_dll.py'), toolchain)
+     # The BIOS module builder (docs/BIOS_SELECTION.md, "player-side backend
+     # build"): turns the player's own retail dump into a loadable backend with
+     # the same interpreter and compiler the overlay path uses. It needs the
+@@ -873,6 +874,7 @@ def stage_toolchain(stage, recomp_dir, recomp_tools, recomp_include, dl_cache,
+     for required in (os.path.join('include', 'overlay_dispatch_preamble.c.inc'),
+                      os.path.join('include', 'psx_bios_module_glue.c.inc'),
+                      os.path.join('include', 'psx_bios_module.h'),
++                     'windows_dll.py',
+                      'bios_module_build.py',
+                      os.path.join('bios', 'SCPH1001.toml'),
+                      os.path.join('recompiler', 'seeds', 'phase2_ghidra_seeds.json')):

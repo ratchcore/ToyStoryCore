@@ -1,0 +1,13 @@
+*.bin
+*.cue
+*.iso
+*.exe
+*.zip
+*.log
+__pycache__/
+generated/
+disc/
+build*/
+saves/
+game/src/patches.h
+launcher/assets/app.ico
