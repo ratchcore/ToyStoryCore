@@ -153,6 +153,10 @@ class Updater {
     void Run(string exe, string args, string dir, string bin, StringBuilder log, Action<string> line) {
         var psi = new ProcessStartInfo(exe, args) { WorkingDirectory = dir, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         psi.EnvironmentVariables["PATH"] = bin + ";" + Environment.GetEnvironmentVariable("SystemRoot") + "\\System32;" + Environment.GetEnvironmentVariable("SystemRoot");
+        // Das CMake aus WinLibs kennt von selbst keine Zertifikate; ohne die mitgelieferte Liste scheitern
+        // seine Downloads. Die Pruefung bleibt eingeschaltet.
+        string ca = Path.Combine(bin, "curl-ca-bundle.crt");
+        if (File.Exists(ca)) psi.EnvironmentVariables["SSL_CERT_FILE"] = ca;
         using (var p = new Process { StartInfo = psi }) {
             DataReceivedEventHandler got = (o, e) => { if (e.Data == null) return; lock (log) log.AppendLine(e.Data); if (line != null) line(e.Data); };
             p.OutputDataReceived += got; p.ErrorDataReceived += got;
@@ -197,7 +201,7 @@ class Updater {
 
         report("Bau vorbereiten (lädt beim ersten Mal SDL und zlib) …", 0.32);
         string cmake = Path.Combine(bin, "cmake.exe"), slash = bin.Replace('\\', '/');
-        Run(cmake, "-S game -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=\"" + slash + "/gcc.exe\" -DCMAKE_CXX_COMPILER=\"" + slash + "/g++.exe\" -DCMAKE_MAKE_PROGRAM=\"" + slash + "/ninja.exe\" -DPSX_RECOMP_UI=OFF -DPSX_NETPLAY=OFF -DCMAKE_CXX_FLAGS=-fno-char8_t " + Environment.GetEnvironmentVariable("TSC_CMAKE"), dir, bin, log, null);
+        Run(cmake, "-S game -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=\"" + slash + "/gcc.exe\" -DCMAKE_CXX_COMPILER=\"" + slash + "/g++.exe\" -DCMAKE_MAKE_PROGRAM=\"" + slash + "/ninja.exe\" -DPSX_RECOMP_UI=OFF -DPSX_NETPLAY=OFF -DCMAKE_CXX_FLAGS=-fno-char8_t -DCMAKE_TLS_CAINFO=\"" + slash + "/curl-ca-bundle.crt\" " + Environment.GetEnvironmentVariable("TSC_CMAKE"), dir, bin, log, null);
         Run(cmake, "--build build --target psx-runtime", dir, bin, log, s => {
             var m = Regex.Match(s, @"^\[(\d+)/(\d+)\]");
             if (m.Success) report("Spiel bauen: Schritt " + m.Groups[1].Value + " von " + m.Groups[2].Value, 0.36 + 0.60 * int.Parse(m.Groups[1].Value) / Math.Max(1, int.Parse(m.Groups[2].Value)));
