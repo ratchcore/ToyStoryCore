@@ -5,9 +5,10 @@
 **Toy Story 2 (PS1, deutsche Version) als echtes Windows-Spiel.** Mod by RatchCore.
 
 > [!IMPORTANT]
-> Du brauchst dein **eigenes Disc-Image** der deutschen Version (SLES-02406, BIN/CUE oder ISO).
-> Dieses Projekt enthält keine Spieldaten, keinen Code des Spiels und kein Sony-BIOS.
-> Der Launcher baut das Spiel auf deinem PC aus deiner Disc.
+> **Inoffizielles Fanprojekt. Wir liefern keine Spielinhalte und keine Disc.**
+> Du musst Toy Story 2 (deutsche PS1-Version, SLES-02406) selbst besitzen und brauchst ein Disc-Image
+> **deiner eigenen Kopie** (BIN/CUE oder ISO). Der Launcher baut das Spiel daraus auf deinem PC.
+> Siehe [Rechtliches](#rechtliches).
 
 ## So geht's
 
@@ -45,4 +46,10 @@ Andere Level und Bosse sind noch wenig getestet. Fehler gern unter Issues melden
 
 Gebaut mit [psxrecomp](https://github.com/mstan/psxrecomp) von Matthew Stanley (PolyForm Noncommercial), mit [OpenBIOS](https://github.com/grumpycoders/pcsx-redux) (MIT), SDL und GCC.
 
-Nur für nicht-kommerzielle Nutzung, siehe [LICENSE](LICENSE). Fan-Projekt ohne Verbindung zu Disney, Pixar, Activision oder Sony. Alle Rechte am Originalspiel und an den Marken liegen bei ihren Inhabern.
+Nur für nicht-kommerzielle Nutzung, siehe [LICENSE](LICENSE). ## Rechtliches
+
+- **Inoffizielles, nicht-kommerzielles Fanprojekt.** Nicht mit Disney, Pixar, Activision, Traveller's Tales oder Sony verbunden und von ihnen weder genehmigt noch unterstützt.
+- **Keine Spielinhalte.** Weder dieses Repository noch die Downloads enthalten eine Disc, ein Disc-Image, Spieldateien, Code des Spiels, ein fertig gebautes Spiel oder ein Sony-BIOS.
+- **Eigenes Spiel erforderlich.** Nutze den Launcher nur mit einem Abbild einer Disc, die du selbst besitzt, und beachte das Recht deines Landes. Gib weder das Abbild noch das daraus gebaute Spiel weiter.
+- **Marken und Rechte** an "Toy Story", den Figuren und dem Originalspiel liegen bei ihren jeweiligen Inhabern.
+- **Ohne Gewähr.** Nutzung auf eigene Verantwortung.
