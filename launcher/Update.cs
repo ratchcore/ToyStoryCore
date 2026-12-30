@@ -14,7 +14,7 @@ using System.Web.Script.Serialization;
 // Installieren und Aktualisieren. Das fertige Spiel wird nie heruntergeladen: Der Launcher holt das
 // Paket mit unserem eigenen Code und baut das Spiel hier aus der Disc des Spielers.
 static class App {
-    public const string Version = "1.0";
+    public const string Version = "1.1";
     public const string Repo = "ratchcore/ToyStoryCore";
     public const string PackName = "ToyStoryCore-Paket.zip", LauncherName = "ToyStoryCore.exe";
     public const string Title = "Toy Story Core - " + Version;

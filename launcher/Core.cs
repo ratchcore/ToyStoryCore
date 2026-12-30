@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 
 [assembly: System.Reflection.AssemblyTitle("Toy Story Core for Windows")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
 
 // Belegung: "k:<RetroArch-Taste>" fuer Tastatur, "m:<Maustaste>" fuer Maus.
 class Pad {

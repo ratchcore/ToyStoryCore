@@ -114,7 +114,7 @@ static const uint32_t pause_code[] = {
 #define MAX_W 1920
 
 enum { PAGE_TITLE = 4, PAGE_MAIN = 0, PAGE_OPTIONS = 1, PAGE_VIDEO = 2, PAGE_KEYS = 3,
-       PAGE_PAUSE = 5, PAGE_CONFIRM = 6, PAGE_STATES = 7 };
+       PAGE_PAUSE = 5, PAGE_CONFIRM = 6, PAGE_STATES = 7, PAGE_SKINS = 8 };
 #define ST_SLOTS SAVESTATE_SLOTS                     /* the slots of F7 */
 #define ST_CARD  ST_SLOTS                            /* the game's memory card screen */
 #define ST_BACK  (ST_SLOTS + 1)
@@ -192,6 +192,10 @@ static void states_read(void)
 }
 
 /* ---------------------------------------------------------------- pages */
+#define SKIN_LEVEL 10            /* from this level on the red robot can be worn */
+static volatile int x_level;     /* Buzz's level, see below */
+static int skin_red(void);
+
 static int rows_of(int page, Row* r)
 {
     int n = 0;
@@ -216,8 +220,16 @@ static int rows_of(int page, Row* r)
         ADD("Effekt-Lautstärke", ROW_SLIDER); r[n - 1].level = m_sound;
         ADD("Grafik", ROW_LINK);
         ADD("Steuerung", ROW_LINK);
+        ADD("Skins", ROW_LINK);
         ADD("Level verlassen", ROW_LINK);
         ADD("Spiel beenden", ROW_LINK);
+    } else if (page == PAGE_SKINS) {
+        const int red = skin_red();
+        ADD(red ? "Buzz Lightyear" : "Buzz Lightyear  \xC2\xB7  ausgew\xC3\xA4hlt", ROW_LINK);
+        if (x_level >= SKIN_LEVEL)
+            ADD(red ? "Roter Roboter  \xC2\xB7  ausgew\xC3\xA4hlt" : "Roter Roboter", ROW_LINK);
+        else { ADD("Roter Roboter", ROW_OFF); snprintf(r[n - 1].value, sizeof r[n - 1].value, "ab Level %d", SKIN_LEVEL); }
+        ADD("Zurück", ROW_LINK);
     } else if (page == PAGE_CONFIRM) {
         ADD("Nein, weiterspielen", ROW_LINK);
         ADD(m_confirm_quit ? "Ja, Spiel beenden" : "Ja, Level verlassen", ROW_LINK);
@@ -294,6 +306,9 @@ static Box row_box(View v, int page, int i, int n)
     b.x = (v.w - b.w) / 2;
     if (page == PAGE_KEYS) { b.y = (int)(v.h * 0.845f); b.h = (int)(v.h * 0.07f); return b; }
     if (page == PAGE_CONFIRM) { b.w = (int)(v.h * 0.72f); b.x = (v.w - b.w) / 2; b.h = (int)(v.h * 0.08f); b.y = (int)(v.h * 0.47f + i * v.h * 0.11f); return b; }
+    if (page == PAGE_SKINS) {   /* low down, so that Buzz stays in sight */
+        b.w = (int)(v.h * 0.72f); b.x = (v.w - b.w) / 2; b.h = (int)(v.h * 0.072f); b.y = (int)(v.h * 0.66f + i * v.h * 0.085f); return b;
+    }
     b.h = (int)(row_step(v, n) * 0.9f);
     b.y = (int)(v.h * 0.21f + i * row_step(v, n));
     return b;
@@ -663,19 +678,19 @@ static void draw_page(View v, int page)
 {
     Row r[16];
     const int n = rows_of(page, r);
-    const int see_through = page == PAGE_PAUSE || page == PAGE_CONFIRM;
+    const int see_through = page == PAGE_PAUSE || page == PAGE_CONFIRM || page == PAGE_SKINS;
     if (see_through) {   /* the game stays visible, darkened, behind a panel */
         for (int i = 0; i < v.w * v.h; ++i) canvas[i] = 0x78060516u;
         const Box first = row_box(v, page, 0, n), last = row_box(v, page, n - 1, n);
         const int pad = (int)(v.h * 0.035f);
-        Box panel = {first.x - pad, (int)(v.h * (page == PAGE_PAUSE ? 0.045f : 0.25f)), first.w + 2 * pad, 0};
+        Box panel = {first.x - pad, (int)(v.h * (page == PAGE_PAUSE ? 0.045f : page == PAGE_SKINS ? 0.625f : 0.25f)), first.w + 2 * pad, 0};
         panel.h = last.y + last.h + pad - panel.y;
         rounded(panel, (int)(v.h * 0.04f), 0x0E0B30, 253, 0x4A8CFF, 240);
     } else
         memcpy(canvas, sky, (size_t)v.w * v.h * 4);
     text(v.w / 2, (int)(v.h * (page == PAGE_CONFIRM ? 0.34f : 0.11f)), (int)(v.h * (page == PAGE_CONFIRM ? 0.062f : 0.078f)), 0, YELLOW, 130,
          page == PAGE_OPTIONS ? "OPTIONEN" : page == PAGE_VIDEO ? "GRAFIK" : page == PAGE_KEYS ? "STEUERUNG"
-         : page == PAGE_STATES ? "SPEICHERSTAND" : page == PAGE_PAUSE ? "PAUSE" : m_confirm_quit ? "SPIEL BEENDEN?" : "LEVEL VERLASSEN?");
+         : page == PAGE_STATES ? "SPEICHERSTAND" : page == PAGE_SKINS ? "SKINS" : page == PAGE_PAUSE ? "PAUSE" : m_confirm_quit ? "SPIEL BEENDEN?" : "LEVEL VERLASSEN?");
     if (page == PAGE_CONFIRM)
         text(v.w / 2, (int)(v.h * 0.41f), (int)(v.h * 0.03f), 0, 0xC9D6FF, 0,
              "Nicht gespeicherter Fortschritt geht verloren.");
@@ -960,6 +975,13 @@ static volatile int x_level = 1, x_have, x_need = 100, x_gain, x_up, x_serial = 
 static int x_total = -1;
 static volatile int x_shown;   /* experience named below the bar */
 
+/* The look: Buzz as the game draws him, or our red robot (a texture pack), which level
+ * SKIN_LEVEL unlocks. Without a choice yet the robot is worn once it is there. */
+void gpu_hd_textures_set_hidden(int hidden);
+static int skin_choice = -2;   /* -2 not read yet, -1 none, 0 Buzz, 1 robot */
+static int skin_red(void);
+static void skin_pick(int red);
+
 static int xp_step(int level) { return 100 + 20 * (level - 1); }   /* from this level to the next */
 
 static void xp_split(void)
@@ -979,6 +1001,35 @@ static void xp_path(char* path)
     DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
     while (n && path[n - 1] != '\\') --n;
     snprintf(path + n, MAX_PATH - n, "level_stand.txt");
+}
+
+static void skin_path(char* path)
+{
+    xp_path(path);
+    const size_t n = strlen(path);
+    snprintf(path + n, MAX_PATH - n, ".skin");
+}
+
+static int skin_red(void)
+{
+    if (skin_choice == -2) {
+        char path[MAX_PATH + 8];
+        skin_path(path);
+        FILE* f = fopen(path, "r");
+        skin_choice = -1;
+        if (f) { if (fscanf(f, "%d", &skin_choice) != 1) skin_choice = -1; fclose(f); }
+    }
+    return x_level >= SKIN_LEVEL && skin_choice != 0;
+}
+
+static void skin_pick(int red)
+{
+    char path[MAX_PATH + 8];
+    skin_path(path);
+    skin_choice = red != 0;
+    FILE* f = fopen(path, "w");
+    if (f) { fprintf(f, "%d\n", skin_choice); fclose(f); }
+    m_dirty = 1;
 }
 
 static void xp_load(void)
@@ -1023,6 +1074,8 @@ static void xp_install(void)
 /* From level 5: pink laser shots, the fully charged one golden, and a sound of our own when
  * the level is reached. Only the look changes, not the damage. */
 #define POWER_LEVEL 5
+#define TURBO_LEVEL 10
+#define WINGS_LEVEL 15
 #define LASER_FLAG  0x8000D3ACu   /* 1 from POWER_LEVEL on */
 #define LASER_CAVE  0x8000D3C0u
 #define SHOT_COUNT 0x8000D450u   /* golden shots made so far */
@@ -1031,6 +1084,7 @@ static void xp_install(void)
 #define SHOTS       0x800B2798u   /* 4 entries of 44 bytes: +36 time left, +40 R,G,B, +43 width */
 
 static void shot_sound(void);
+static void level_reached(int before);
 
 static void laser_vblank(void)
 {
@@ -1122,6 +1176,23 @@ static void power_sound(void)
     play_sound(&stream, pcm, sizeof pcm, getenv("TS2_TON_DATEI"));
 }
 
+/* What a new level brings. Turbo shoes make the sprint much faster (pc_controls.c asks
+ * menu_level), with the wings Buzz glides while the jump button is held. */
+#define GLIDE_FALL 350   /* fastest sinking while gliding, same unit as SPEED_Y */
+static volatile int un_level, un_left, un_serial;
+int menu_level(void) { return x_level; }
+
+static void level_reached(int before)
+{
+    static const int at[] = {POWER_LEVEL, TURBO_LEVEL, WINGS_LEVEL};
+    for (int i = 2; i >= 0; --i)
+        if (before < at[i] && x_level >= at[i]) {
+            power_sound();
+            if (i) { un_level = at[i]; un_left = 6 * 50; ++un_serial; }
+            return;
+        }
+}
+
 /* The charged shot: a bright beam falling in pitch, a hiss and a deep thump, made here too. */
 static void shot_sound(void)
 {
@@ -1190,7 +1261,7 @@ static void xp_vblank(void)
     x_gain = 90;
     xp_split();
     if (x_level > before) x_up = 200;
-    if (before < POWER_LEVEL && x_level >= POWER_LEVEL) power_sound();
+    level_reached(before);
     if (!unsaved) unsaved = 100;
     if (x_level > before) { xp_store(); unsaved = 0; }
     x_shown = shown;
@@ -1349,7 +1420,7 @@ static void dev_set_level(int level)
     x_total = total;
     x_gain = x_up = 0;
     xp_split();
-    if (before < POWER_LEVEL && x_level >= POWER_LEVEL) power_sound();
+    level_reached(before);
 }
 
 static void dev_vblank(void)
@@ -1373,7 +1444,7 @@ static void dev_vblank(void)
             xp_split();
             x_shown = 50; x_gain = 90;
             if (x_level > level) x_up = 200;
-            if (level < POWER_LEVEL && x_level >= POWER_LEVEL) power_sound();
+            level_reached(level);
         } else if (row == D_GOD) d_god = !d_god;
         else if (row == D_LIVES) d_lives = !d_lives;
         else if (row == D_COINS) {   /* more than five at once gives no experience */
@@ -1461,6 +1532,9 @@ static int in_andys_house(void)
 }
 #define PHASE      0x800B25FCu   /* 0 ground, 1 jump, 2 fall, 5 double jump, 6 fall after it */
 #define ANIM_STEP  0x800B25F2u   /* picture of Buzz's current movement, counts up */
+#define AIR_TIME   0x800A1708u   /* game pictures of falling; 80 = long fall pose and hard landing */
+#define BUZZ_STEP  0x800B25EEu   /* and 800B25F2 */
+#define BUZZ_ANIM  0x800B2600u   /* and 800B2602 */
 #define SPEED_Y    0x800B25DCu   /* Buzz's vertical speed, negative = up, +256 a picture */
 #define PAD_HELD   0x800A15CCu   /* the game's buttons held, 1 = down */
 #define JUMP3_SPEED 2200
@@ -1503,6 +1577,50 @@ static void pickup_sound(int ending)
         pcm[i] = (int16_t)(v / 1.3f * env * fade * gain * 32767.0f);
     }
     play_sound(&stream, pcm, (size_t)len * 2, getenv("TS2_SPRUNGTON_DATEI"));
+}
+
+/* Gliding shows Buzz's own wings: they are out in the first pictures of the game's animation
+ * number WINGS_ANIM, so that picture is held. Only the look changes; the phase of the jump stays,
+ * or the held button would make the game jump again and again. */
+#define WINGS_ANIM 8
+#define WINGS_STEP 6
+/* While he shoots the game draws his upper half from a second set of animations (number + 26),
+ * and those have no wings. While gliding the branch at SHOT_POSE skips that; the shot itself
+ * is not touched. */
+#define SHOT_POSE      0x8007AA7Cu
+#define SHOT_POSE_OLD  0x18400019u   /* blez v0: not shooting */
+#define SHOT_POSE_SKIP 0x10000019u   /* always */
+static void shot_pose(int skip)
+{
+    const uint32_t now = psx_mod_read_word(SHOT_POSE), want = skip ? SHOT_POSE_SKIP : SHOT_POSE_OLD;
+    if (now != want && now == (skip ? SHOT_POSE_OLD : SHOT_POSE_SKIP)) psx_mod_write_code_word(SHOT_POSE, want);
+}
+
+static int wings_glide(void)
+{
+    if (!h_on || x_level < WINGS_LEVEL) return 0;
+    const uint16_t phase = psx_mod_read_half(PHASE);
+    if (phase == 0 || phase == 4 || phase > 6) return 0;   /* only in the air: jump and fall */
+    const int32_t fall = (int32_t)psx_mod_read_word(SPEED_Y);
+    if (fall <= 0 || !(psx_mod_read_half(PAD_HELD) & PAD_CROSS)) return 0;   /* rising or standing */
+    if (fall > GLIDE_FALL) psx_mod_write_word(SPEED_Y, GLIDE_FALL);
+    /* A glide is no long fall: without this the game keeps switching to its falling pose and
+     * lets him land on all fours. */
+    if ((int32_t)psx_mod_read_word(AIR_TIME) > 1) psx_mod_write_word(AIR_TIME, 1);
+    for (int part = 0; part < 2; ++part) {   /* upper and lower half of the figure */
+        /* Only jump and fall pictures are replaced; shooting and being hit keep their own. */
+        const uint16_t anim = psx_mod_read_half(BUZZ_ANIM + 2 * part);
+        if (anim > 12 || !(0x113Eu >> anim & 1)) continue;   /* 1..5, 8, 12 */
+        psx_mod_write_half(BUZZ_ANIM + 2 * part, WINGS_ANIM);
+        psx_mod_write_half(BUZZ_STEP + 4 * part, WINGS_STEP);
+    }
+    return 1;
+}
+
+static void wings_vblank(void)
+{
+    if (un_left) --un_left;
+    shot_pose(wings_glide());
 }
 
 static void powerup_vblank(void)
@@ -1729,6 +1847,32 @@ static void powerup_draw(struct CPUState* cpu, uint32_t address)
     psx_mod_write_word(entry, (head & 0xFF000000u) | (start & 0xFFFFFFu));
 }
 
+/* Above the timer: which ability the new level brought. */
+static const uint32_t* unlock_image(int px, int py, int pw, int ph, int* x, int* y, int* w, int* h)
+{
+    static uint32_t* buf; static int bw, bh, drawn;
+    if (!un_left) return NULL;
+    const int W = ph * 78 / 100, H = ph * 120 / 1000;
+    if (H < 24) return NULL;
+    if (bw != W || bh != H) { free(buf); buf = malloc((size_t)W * H * 4); bw = W; bh = H; drawn = 0; }
+    if (!buf) return NULL;
+    if (drawn != un_serial) {
+        drawn = un_serial;
+        memset(buf, 0, (size_t)W * H * 4);
+        uint32_t* const was = canvas; const int was_w = canvas_w, was_h = canvas_h;
+        canvas = buf; canvas_w = W; canvas_h = H;
+        const Box all = {0, 0, W, H};
+        const int turbo = un_level == TURBO_LEVEL;
+        cut_box(all, H / 4, 0x151E30, 230, 0x5CE68A, 0xE8B454);
+        text(W / 2, H * 30 / 100, H * 36 / 100, 0, 0xFFD23C, 110, turbo ? "TURBO-SCHUHE UND ROTER SKIN" : "FL\xC3\x9CGEL FREIGESCHALTET");
+        text(W / 2, H * 72 / 100, H * 26 / 100, 0, 0xF2F8FF, 30,
+             turbo ? "Sprint-Taste: viel schneller  \xC2\xB7  Skin: Pause, dann Skins" : "Sprungtaste in der Luft halten, um zu gleiten");
+        canvas = was; canvas_w = was_w; canvas_h = was_h;
+    }
+    *x = px + (pw - W) / 2; *y = py + ph * 740 / 1000; *w = W; *h = H;
+    return buf;
+}
+
 /* Bottom middle: how long the effect still lasts. */
 static const uint32_t* timer_render(const Pic* icon, int ph, int* out_w, int* out_h)
 {
@@ -1798,6 +1942,8 @@ static void hud_draw(int ww, int wh)
     int w, h, ux, uy;
     const uint32_t* up = powerup_image(px, py, pw, ph, &ux, &uy, &w, &h);
     if (up) psx_gl_overlay_image_rect(up, w, h, ww, wh, ux, uy);
+    const uint32_t* un = unlock_image(px, py, pw, ph, &ux, &uy, &w, &h);
+    if (un) psx_gl_overlay_image_rect(un, w, h, ww, wh, ux, uy);
     const uint32_t* bar = xp_render(pw, ph, &w, &h);
     if (bar) psx_gl_overlay_image_rect(bar, w, h, ww, wh, px + (pw - w) / 2, py + ph / 80);
     const uint32_t* dev = d_open ? dev_render(ph, &w, &h) : NULL;
@@ -1887,6 +2033,10 @@ static void hud_dump(const char* path)
         for (int i = 0; i < bw; ++i)
             if (ux + i >= 0 && ux + i < 1920 && uy + j >= 0 && uy + j < 1080 && up[j * bw + i] >> 24)
                 all[(uy + j) * 1920 + ux + i] = up[j * bw + i];
+    up = h_on ? unlock_image(0, 0, 1920, 1080, &ux, &uy, &bw, &bh) : NULL;
+    for (int j = 0; up && j < bh; ++j)
+        for (int i = 0; i < bw; ++i)
+            if (up[j * bw + i] >> 24) all[(uy + j) * 1920 + ux + i] = up[j * bw + i];
     const uint32_t* bar = h_on ? xp_render(1920, 1080, &bw, &bh) : NULL;
     for (int j = 0; bar && j < bh; ++j)
         for (int i = 0; i < bw; ++i)
@@ -2008,7 +2158,8 @@ static void back(void)
     if (m_page == PAGE_OPTIONS) go(PAGE_MAIN, m_back_row);
     else if (m_page == PAGE_VIDEO) go(m_paused ? PAGE_PAUSE : PAGE_OPTIONS, m_paused ? 4 : 0);
     else if (m_page == PAGE_KEYS) go(m_paused ? PAGE_PAUSE : PAGE_OPTIONS, m_paused ? 5 : 3);
-    else if (m_page == PAGE_CONFIRM) go(PAGE_PAUSE, m_confirm_quit ? 7 : 6);
+    else if (m_page == PAGE_CONFIRM) go(PAGE_PAUSE, m_confirm_quit ? 8 : 7);
+    else if (m_page == PAGE_SKINS) go(PAGE_PAUSE, 6);
     else if (m_page == PAGE_PAUSE) pause_press(0, 0);
     else if (m_page == PAGE_STATES) go(PAGE_MAIN, 2);
 }
@@ -2043,7 +2194,13 @@ static void activate(int row)
         if (row == 0) pause_press(0, 0);
         else if (row == 4) go(PAGE_VIDEO, 0);
         else if (row == 5) go(PAGE_KEYS, 0);
-        else { m_confirm_quit = row == 7; go(PAGE_CONFIRM, 0); }
+        else if (row == 6) go(PAGE_SKINS, skin_red());
+        else { m_confirm_quit = row == 8; go(PAGE_CONFIRM, 0); }
+        return;
+    }
+    if (m_page == PAGE_SKINS) {
+        if (row == 2) back();
+        else skin_pick(row);
         return;
     }
     if (m_page == PAGE_CONFIRM) {
@@ -2263,7 +2420,9 @@ int menu_vblank(void)
     xp_vblank();
     laser_vblank();
     dev_vblank();
+    wings_vblank();
     powerup_vblank();
+    gpu_hd_textures_set_hidden(!skin_red());
     const char* hud_path = getenv("TS2_HUD_BILD");
     static int hud_n;
     if (hud_path && ++hud_n % 25 == 0) hud_dump(hud_path);

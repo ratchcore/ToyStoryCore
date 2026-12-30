@@ -21,14 +21,15 @@ Die Datei ist nicht signiert; Windows fragt beim ersten Start eventuell nach ("W
 
 **Updates:** Der Launcher prüft beim Start, ob es eine neue Version gibt, lädt sie und baut neu. Deine Spielstände (`spiel/saves`) bleiben erhalten.
 
-## Was drin ist (1.0)
+## Was drin ist (1.1)
 
 - Breitbild 16:9, 50 Bilder pro Sekunde, freie Maus-Kamera, Sprint, keine Zielautomatik
 - Neue Menüs mit Maus, Speicherstände mit Bild (F7) auch aus dem Hauptmenü
 - Neues HUD für Leben, Energie, Münzen und Laser
 - Level-System bis Level 50, ab Level 5 pinke und goldene Laserschüsse mit eigenem Sound
 - Power-Up "Dreifachsprung" in Andys Zimmer
-- Eigene Spielfigur: roter Roboter
+- Ab Level 10 Turbo-Schuhe, ab Level 15 Gleiten mit den Flügeln
+- Skin-Auswahl im Pause-Menü: Buzz Lightyear oder ab Level 10 unser roter Roboter
 - F1: Entwickler-Modus
 
 Andere Level und Bosse sind noch wenig getestet. Fehler gern unter Issues melden.

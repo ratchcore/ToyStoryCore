@@ -64,8 +64,22 @@ index 4ce9c929..e246a0bc 100644
  int  psx_ws_cull_vxrange(uint32_t x, uint32_t imm);
  /* True if a run of instruction words carries the screen-extent reject signature
   * (a width compare AND a height compare from the configured immediate sets).
+diff --git a/runtime/include/gpu_hd_textures.h b/runtime/include/gpu_hd_textures.h
+index 3fe02239..99004ee4 100644
+--- a/runtime/include/gpu_hd_textures.h
++++ b/runtime/include/gpu_hd_textures.h
+@@ -18,6 +18,9 @@ void gpu_hd_textures_shutdown(void);
+ int gpu_hd_textures_reload(char* error, size_t capacity);
+ void gpu_hd_textures_set_dump_enabled(int enabled);
+ int gpu_hd_textures_replacements_enabled(void);
++/* Draw the game's own textures although a pack is loaded; upload tracking goes on, so the
++ * pack can come back at any time. For a choice of looks made while the game runs. */
++void gpu_hd_textures_set_hidden(int hidden);
+ int gpu_hd_textures_dump_enabled(void);
+ int gpu_hd_textures_active(void);
+ typedef struct GpuHdTextureDiag {
 diff --git a/runtime/include/window_fullscreen.h b/runtime/include/window_fullscreen.h
-index 2a74dd5c..8d64c27f 100644
+index 2a74dd5c..7adab38d 100644
 --- a/runtime/include/window_fullscreen.h
 +++ b/runtime/include/window_fullscreen.h
 @@ -65,7 +65,11 @@ static inline int psx_window_fullscreen_set(SDL_Window* window,
@@ -202,10 +216,26 @@ index 037b6c6b..250b078c 100644
  
  /* Composite host toast + volume bar into the default framebuffer, then swap. */
 diff --git a/runtime/src/gpu_hd_textures.cpp b/runtime/src/gpu_hd_textures.cpp
-index 62811dd9..8e6a8859 100644
+index 62811dd9..e24646e0 100644
 --- a/runtime/src/gpu_hd_textures.cpp
 +++ b/runtime/src/gpu_hd_textures.cpp
-@@ -514,7 +514,14 @@ extern "C" void gpu_hd_textures_track_upload(int x, int y, int width, int height
+@@ -265,6 +265,7 @@ void dump_query(const HdTextureDrawQuery& query, int semi) {
+ }
+ }
+ 
++static bool replacements_hidden;
+ extern "C" int gpu_hd_textures_configure(const char* root, int replacements,
+                                           int dump, char* error, size_t capacity) {
+     if (error && capacity) error[0] = 0;
+@@ -367,6 +368,7 @@ extern "C" void gpu_hd_textures_set_dump_enabled(int enabled) {
+     session->dump = enabled != 0;
+     session->dump_failed = false;
+ }
++extern "C" void gpu_hd_textures_set_hidden(int hidden) { replacements_hidden = hidden != 0; }
+ extern "C" int gpu_hd_textures_replacements_enabled(void) { return session && session->replacements; }
+ extern "C" int gpu_hd_textures_dump_enabled(void) { return session && session->dump; }
+ extern "C" int gpu_hd_textures_active(void) { return session && (session->replacements || session->dump); }
+@@ -514,7 +516,14 @@ extern "C" void gpu_hd_textures_track_upload(int x, int y, int width, int height
  }
  extern "C" void gpu_hd_textures_restage(void) {
      gpu_hd_textures_reset_tracking();
@@ -221,6 +251,15 @@ index 62811dd9..8e6a8859 100644
      /* Only a rectangle whose restored words still hash to a replacement key
       * becomes resident again: the same words at the same place as an upload
       * this session saw, so no identity is invented. */
+@@ -539,7 +548,7 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
+     HdTextureDrawQuery query{};
+     if (!make_query(tp, cx, cy, limits, window, query)) return 0;
+     dump_query(query, semi);
+-    if (!session->replacements) return 0;
++    if (!session->replacements || replacements_hidden) return 0;
+     auto lease = std::unique_ptr<Lease>(new (std::nothrow) Lease);
+     if (!lease) return 0;
+     if (session->beetle) {
 diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
 index 00f1faf3..4ea90a9f 100644
 --- a/runtime/src/main.cpp

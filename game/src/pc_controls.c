@@ -356,7 +356,10 @@ static void pc_vblank(void)
     int held = window != NULL && keys[cfg.sprint_key];
     if (window && cfg.sprint_key == SDL_SCANCODE_LSHIFT) held |= keys[SDL_SCANCODE_RSHIFT];
     if (window && cfg.sprint_key == SDL_SCANCODE_UNKNOWN) held = 0;
-    if (window || held != sprinting) psx_mod_write_word(SPRINT_ON, held ? cfg.sprint : 0);
+    if (env_int("TS2_TEST_SPRINT", 0)) held = 1;
+    /* Turbo shoes from level 10: the sprint gets another 55 % on top. */
+    const int extra = cfg.sprint + (menu_level() >= 10 ? 55 * 16384 / 100 : 0);
+    if (window || held != sprinting || env_int("TS2_TEST_SPRINT", 0)) psx_mod_write_word(SPRINT_ON, held ? extra : 0);
     sprinting = held;
 
     if (window) crosshair(window, following && cfg.crosshair && !in_menu);

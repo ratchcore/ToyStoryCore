@@ -83,12 +83,14 @@ class MainWindow : Window {
         play.Content = !NeedsInstall ? "Jetzt Spielen" : Updater.Installed == null ? "Installieren" : "Aktualisieren";
         if (NeedsInstall && play.IsEnabled) Say(Updater.Installed == null ? "Einmalig: Das Spiel wird aus deiner Disc gebaut (lädt rund 300 MB)." : "Version " + Wanted + " ist verfügbar.", "#FFB020");
     }
+    void VersionState(string state) { F<TextBlock>("VersionText").Text = "Version " + App.Version + "  ·  " + state; }
     void CheckUpdate() {
-        Ready();
+        Ready(); VersionState("suche Updates …");
         new Thread(() => {
             Release r = Release.Latest();
             Dispatcher.BeginInvoke(new Action(() => {
                 latest = r; Ready();
+                VersionState(r == null ? "Update-Prüfung nicht möglich" : Release.Newer(r.Version, Updater.Installed ?? App.Version) || Release.Newer(r.Version, App.Version) ? "Update " + r.Version + " verfügbar" : "auf dem neuesten Stand");
                 // Automatisch aktualisieren, wenn schon installiert ist (abschaltbar in den Einstellungen).
                 if (NeedsInstall && play.IsEnabled && (UpdateNow || (Updater.Installed != null && Settings.Get("auto.update", "1") == "1"))) Install();
             }));
@@ -134,9 +136,9 @@ class MainWindow : Window {
 
     void BuildNews() {
         var p = F<StackPanel>("PageNews");
-        News(p, "Version 1.0", "Toy Story Core ist da", "Das Spiel läuft als echtes Windows-Programm in Breitbild mit 50 Bildern, mit freier Maus-Kamera, Sprint und neuen Menüs. Neue Versionen holt der Launcher von selbst.", true);
-        News(p, "Neu", "Level-System und Power-Ups", "Sammle Erfahrung bis Level 50. Ab Level 5 schießt du pinke und goldene Laser. In Andys Zimmer wartet der Dreifachsprung.", false);
-        News(p, "Neu", "Neues HUD, neuer Look", "Neue Anzeigen für Leben, Energie, Münzen und Laser, ein roter Roboter als Spielfigur und Speicherstände mit Bild (F7). F1 öffnet den Entwickler-Modus.", false);
+        News(p, "Version 1.1", "Turbo-Schuhe, Flügel und Skins", "Ab Level 10 rennst du mit den Turbo-Schuhen viel schneller. Ab Level 15 hältst du die Sprungtaste und Buzz gleitet mit seinen Flügeln, auch beim Schießen.", true);
+        News(p, "Neu", "Wähle deinen Skin", "Im Pause-Menü gibt es den Reiter Skins: Buzz Lightyear, wie du ihn kennst, oder ab Level 10 unser roter Roboter.", false);
+        News(p, "Version 1.0", "Toy Story Core ist da", "Breitbild mit 50 Bildern, freie Maus-Kamera, neue Menüs und HUD, Level-System, Dreifachsprung und Updates, die der Launcher von selbst holt.", false);
     }
     void News(StackPanel host, string tag, string head, string body, bool first) {
         var s = new StackPanel(); s.Children.Add(Txt(tag, 13, "#FF5A61"));
