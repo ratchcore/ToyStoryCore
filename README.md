@@ -1,4 +1,4 @@
-![Toy Story Core for Windows](docs/banner.webp)
+<p align="center"><img src="docs/logo.webp" alt="Toy Story Core for Windows" width="460"></p>
 
 # Toy Story Core
 
